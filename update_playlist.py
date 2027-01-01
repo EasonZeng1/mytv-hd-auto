@@ -2,14 +2,14 @@
 """Rebuild the curated mytv playlist.
 
 What changes every day:
-  * all non-curated channels are refreshed from vbskycn/iptv;
-  * the curated CCTV / Hunan lines are health-checked;
-  * if every pinned line of a channel is dead, tested backups are pulled from
-    best-fan/iptv-sources and appended.
+  * all non-curated channels are refreshed from the best/most complete
+    vbskycn/iptv mirror;
+  * the curated CCTV / Hunan lines are health-checked and reported.
 
-The pinned lines stay in the file even when a probe fails, because GitHub's
-cloud runners are outside China and some China-only CDNs may be unreachable
-from the runner while still working on the TV box.
+The pinned lines are never added, removed or reordered by the cloud runner,
+because GitHub's runners are outside China and some China-only CDNs may be
+unreachable from the runner while still working on the TV box.  A shorter or
+failed upstream fetch never shrinks the existing channel list.
 """
 
 from __future__ import annotations
@@ -42,8 +42,6 @@ VBSKY_URLS = [
     "https://cdn.jsdelivr.net/gh/vbskycn/iptv@master/tv/iptv4.m3u",
     "https://gh-proxy.com/https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u",
 ]
-BESTFAN_CCTV_STATUS = "https://cdn.jsdelivr.net/gh/best-fan/iptv-sources@main/cn_cctv_status.m3u8"
-BESTFAN_PROVINCE_STATUS = "https://cdn.jsdelivr.net/gh/best-fan/iptv-sources@main/cn_province_status.m3u8"
 
 
 def gitv(name: str) -> str:
@@ -173,18 +171,24 @@ def parse_m3u(text: str):
 
 
 def fetch_vbsky():
-    last_err = None
+    best = None
+    best_count = 0
+    best_url = None
     for url in VBSKY_URLS:
         try:
             r = requests.get(url, headers={"User-Agent": UA_FETCH}, timeout=(6, 25))
             if r.status_code == 200 and r.text.count("#EXTINF") > 100:
-                print(f"vbskycn: fetched {r.text.count('#EXTINF')} entries from {url}")
-                return r.text
-            last_err = f"HTTP {r.status_code}, {len(r.text)} bytes"
+                n = r.text.count("#EXTINF")
+                print(f"vbskycn mirror {url}: {n} entries")
+                if n > best_count:
+                    best, best_count, best_url = r.text, n, url
+            else:
+                print(f"vbskycn mirror {url}: unusable HTTP {r.status_code}, {len(r.text)} bytes")
         except Exception as e:  # noqa: BLE001
-            last_err = f"{type(e).__name__}: {str(e)[:100]}"
-        print(f"vbskycn fetch failed for {url}: {last_err}")
-    return None
+            print(f"vbskycn mirror {url}: {type(e).__name__}: {str(e)[:100]}")
+    if best is not None:
+        print(f"vbskycn: using mirror with {best_count} entries: {best_url}")
+    return best
 
 
 def probe(url: str, attrs: dict | None = None) -> dict:
@@ -313,32 +317,6 @@ def canonical(name: str) -> str:
     return re.sub(r"[^0-9A-Za-z+]", "", name).upper()
 
 
-def fetch_dynamic_pool():
-    """Daily-tested candidates from best-fan, grouped by canonical CCTV name / Hunan."""
-    pool = {}
-    for url in (BESTFAN_CCTV_STATUS, BESTFAN_PROVINCE_STATUS):
-        try:
-            r = requests.get(url, headers={"User-Agent": UA_FETCH}, timeout=(6, 25))
-            if r.status_code != 200 or "#EXTM3U" not in r.text:
-                print(f"bestfan pool unavailable: {url} HTTP {r.status_code}")
-                continue
-            n = 0
-            for e in parse_m3u(r.text):
-                if e["name"] == "湖南卫视":
-                    key = "湖南卫视"
-                elif re.match(r"^CCTV", e["name"], re.I) and "(" not in e["name"]:
-                    key = canonical(e["name"])
-                else:
-                    continue
-                pool.setdefault(key, [])
-                if e["url"] not in pool[key]:
-                    pool[key].append(e["url"]); n += 1
-            print(f"bestfan pool: {n} candidate lines from {url}")
-        except Exception as e:  # noqa: BLE001
-            print(f"bestfan pool error {url}: {type(e).__name__}: {str(e)[:100]}")
-    return pool
-
-
 def main() -> int:
     existing_text = OUTPUT.read_text(encoding="utf-8") if OUTPUT.exists() else ""
     existing_entries = parse_m3u(existing_text)
@@ -353,12 +331,18 @@ def main() -> int:
     else:
         remainder = old_remainder
         print(f"vbskycn unavailable, keeping {len(old_remainder)} channels from the existing playlist")
+    # jsDelivr has many edge caches and they do not always hold the same
+    # revision.  Never let a stale/smaller mirror shrink the channel list.
+    if len(remainder) < len(old_remainder):
+        print(f"fresh upstream remainder is shorter ({len(remainder)} < {len(old_remainder)}); keeping the existing complete set")
+        remainder = old_remainder
     if len(remainder) < 50:
         print("ERROR: no usable base channel list; refusing to overwrite playlist.m3u", file=sys.stderr)
         return 1
 
-    # Health-check pinned lines in parallel. This is a report and a trigger for
-    # disaster-recovery candidates; pinned lines themselves are never removed.
+    # Health-check pinned lines in parallel, purely as a report.  The result
+    # must never add/remove/reorder lines automatically: the cloud runner is
+    # outside China and geo-blocked probes say nothing about the TV's network.
     probes = {}
     tasks = {}
     with cf.ThreadPoolExecutor(max_workers=8) as ex:
@@ -374,29 +358,12 @@ def main() -> int:
         primary = probes[urls[0]]
         print(f"  {name}: primary={'OK' if primary['ok'] else 'FAIL'} {primary.get('width', '?')}x{primary.get('height', '?')} {primary.get('vcodec', '?')} {primary.get('audio', '?')} {primary.get('kbps', '?')}kbps ratio={primary.get('ratio', '?')} ({primary['reason']})")
 
-    pool = None
     curated = []
     for name, group, urls in PINNED:
         working_pinned = [u for u in urls if probes.get(u, {}).get("ok")]
-        final_urls = list(urls)  # pinned order is always preserved
         if not working_pinned:
-            # Total outage of the pinned lines for this channel: try daily-tested backups.
-            if pool is None:
-                pool = fetch_dynamic_pool()
-            key = "湖南卫视" if name == "湖南卫视" else canonical(name)
-            added = 0
-            for cand in pool.get(key, []):
-                if cand in final_urls:
-                    continue
-                res = probe(cand)
-                if res["ok"] and res.get("ratio", 0) >= 1.4:
-                    final_urls.append(cand); added += 1
-                    print(f"  {name}: added dynamic backup {cand} ({res['width']}x{res['height']} {res['kbps']}kbps x{res['ratio']})")
-                    if added >= 2:
-                        break
-            if added == 0:
-                print(f"  WARNING: {name} has no verified working line in this run; pinned lines kept for the TV box to try")
-        for u in final_urls:
+            print(f"  NOTE: {name} could not be verified from this runner (may be geo/network limited); pinned lines left unchanged")
+        for u in urls:
             curated.append((name, group, u))
 
     out_lines = ['#EXTM3U x-tvg-url="http://epg.51zmt.top:8000/e.xml"']
