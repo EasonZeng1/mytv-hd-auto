@@ -106,8 +106,11 @@ PINNED = [
         gitv("G_CCTV-12-HQ"),
         "http://60.187.244.18:9901/tsfile/live/0012_1.m3u8?key=txiptv&playlive=1&authid=0",
     ]),
-    # Gitv's CCTV-13 feed became unstable (IO/source error) and was removed.
+    # Gitv CCTV-13 feed was unstable on 2027-01-01 night but tested stable
+    # (16.8 Mbps sustained) on 2027-01-02; restored as primary, txiptv line
+    # (122.141.60.94:8888 went offline) demoted to backup.
     ("CCTV-13 新闻", "央视频道", [
+        gitv("G_CCTV-13-HQ"),
         "http://122.141.60.94:8888/tsfile/live/0013_1.m3u8?key=txiptv&playlive=1&authid=0",
         "http://27.129.145.110:4433/hls/13/index.m3u8",
         "http://118.122.144.115:8888/newlive/live/hls/14/live.m3u8",
